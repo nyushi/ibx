@@ -276,3 +276,55 @@ func TestRunLeaseWake(t *testing.T) {
 		t.Fatal("stream missed TTL change")
 	}
 }
+
+func TestIdleScheduledTakeDuringSweep(t *testing.T) {
+	d := indexedServer(t, stage2Server(t))
+	d.stage2Run(t, "box", 0, nil, "send", "--at", "+0s", "--id", "same", "scheduled")
+	d.stage2Run(t, "box", 0, nil, "put", "--id", "same", "pending")
+	<-d.wake
+
+	o := options{root: d.root, index: d.index}
+	_, scheduled := o.sweepBoxes()
+	if len(scheduled) != 1 {
+		t.Fatalf("scheduled boxes: %v", scheduled)
+	}
+	o.box = scheduled[0]
+	found, err := scheduledEntries(o.box)
+	if err != nil || len(found) != 1 {
+		t.Fatalf("scheduled entries: %v, error: %v", found, err)
+	}
+	if _, err := publishScheduled(&o, found[0]); err != errSkip {
+		t.Fatalf("publication should encounter the pending copy: %v", err)
+	}
+	eq(t, d.stage2Run(t, "box", 0, nil, "take"), "same\tpending\n")
+	select {
+	case <-d.wake:
+	default:
+		t.Fatal("take did not wake scheduler while the box was being scanned")
+	}
+}
+
+func TestIdleCachesEmptyPending(t *testing.T) {
+	d := indexedServer(t, stage2Server(t))
+	o := options{box: filepath.Join(d.root, "box"), index: d.index}
+	if err := setup(o.box, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := o.pendingEntries(); err != nil {
+		t.Fatal(err)
+	}
+	d.index.mu.Lock()
+	cached := d.index.box(o.box).pending
+	d.index.mu.Unlock()
+	if cached == nil || len(cached) != 0 {
+		t.Fatalf("empty pending scan was not cached: %#v", cached)
+	}
+	d.stage2Run(t, "box", 0, nil, "put", "--id", "item", "new")
+	eq(t, d.stage2Run(t, "box", 0, nil, "take"), "item\tnew\n")
+	d.index.mu.Lock()
+	cached = d.index.box(o.box).pending
+	d.index.mu.Unlock()
+	if cached == nil || len(cached) != 0 {
+		t.Fatalf("last take did not retain an empty snapshot: %#v", cached)
+	}
+}

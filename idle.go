@@ -75,7 +75,7 @@ func (idx *idleIndex) update(path, removed string) {
 	defer idx.mu.Unlock()
 	b := idx.box(path)
 	b.revision++
-	if removed != "" && len(b.pending) > 1 && b.pending[0].id == removed {
+	if removed != "" && len(b.pending) > 0 && b.pending[0].id == removed {
 		b.pending = b.pending[1:]
 	} else {
 		b.pending = nil
@@ -101,6 +101,9 @@ func (o options) pendingEntries() ([]entry, error) {
 	}
 	es, err := entries(dir)
 	if err == nil {
+		if es == nil {
+			es = []entry{}
+		}
 		idx.mu.Lock()
 		// A publication or removal during the scan invalidates its snapshot.
 		if b.revision == revision {
