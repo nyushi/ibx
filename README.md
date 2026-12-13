@@ -113,8 +113,8 @@ remain outside scope.
   changes wake subscribers. A timer rechecks at most 60 seconds later.
   Explicit `--poll` selects the old polling cadence, **not** support for
   out-of-band writes.
-- An idle owned stream now renews every third of its TTL, bounded to
-  1–60 seconds. A crash can therefore leave less time on the last
+- With default polling, an idle owned stream aims to renew every third of its positive TTL, capped at
+  60 seconds in exclusive mode and one second otherwise. A crash can therefore leave less time on the last
   persisted lease than with one-second polling. Owner checks and
   successful renewals still use the on-disk record. For the previous
   renewal cadence use `stream --poll 1`.

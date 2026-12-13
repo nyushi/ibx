@@ -211,6 +211,8 @@ func publishScheduled(o *options, entry scheduledEntry) (body []byte, err error)
 		if _, err := os.Lstat(dest); err == nil {
 			// Legacy put or TTL-based reuse can introduce the same ID
 			// while it is scheduled. Keep both bodies until pending clears.
+			// Arm the retry before unlocking so a racing take wakes the scheduler.
+			o.index.markScheduled(o.box)
 			return errSkip
 		} else if !os.IsNotExist(err) {
 			return err

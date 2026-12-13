@@ -158,8 +158,8 @@ func (o options) sweepBoxes() (boxes, scheduled []string) {
 
 func idleDelay(rec *owner) time.Duration {
 	ttl := sleepDuration(rec.TTL)
-	if ttl <= 3*time.Second {
+	if ttl <= 0 {
 		return time.Second
 	}
-	return min(time.Minute, ttl/3)
+	return max(time.Nanosecond, min(time.Minute, ttl/3))
 }

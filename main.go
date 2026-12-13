@@ -986,6 +986,9 @@ func ownRun(o options) (int, error) {
 	if e := locked(o.box, func() error { return checkOwner(o.box, o, true) }); e != nil {
 		return 0, e
 	}
+	if o.hasTTL {
+		o.index.signal(o.box)
+	}
 	path, e := commandPath(o, o.runArgs[0])
 	if e != nil {
 		return 0, e
@@ -1214,6 +1217,8 @@ func execute(o options) (int, error) {
 			idle := time.Minute
 			if o.index != nil && !o.explicitPoll {
 				changed = o.index.watch(o.box)
+			}
+			if !o.explicitPoll && o.command == "stream" {
 				o.renewDelay = &idle
 			}
 			if o.command == "stream" {
@@ -1243,6 +1248,8 @@ func execute(o options) (int, error) {
 			delay := o.poll
 			if changed != nil {
 				delay = idle.Seconds()
+			} else if o.renewDelay != nil {
+				delay = math.Min(delay, idle.Seconds())
 			}
 			if o.command == "wait" && o.hasTimeout {
 				remaining := o.timeout - time.Since(start).Seconds()

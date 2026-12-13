@@ -234,3 +234,45 @@ func TestIdleExplicitPoll(t *testing.T) {
 		t.Fatalf("poll: %v %v %v", o.explicitPoll, o.poll, err)
 	}
 }
+
+func TestScheduledConflictWake(t *testing.T) {
+	d := indexedServer(t, stage2Server(t))
+	d.stage2Run(t, "box", 0, nil, "put", "--id", "x", "old")
+	o := options{root: d.root, box: filepath.Join(d.root, "box"), index: d.index, wake: d.wake}
+	d.index.markScheduled(o.box)
+	o.sweepBoxes()
+	for len(d.wake) > 0 {
+		<-d.wake
+	}
+	_, err := publishScheduled(&o, scheduledEntry{id: "x"})
+	if err != errSkip {
+		t.Fatal(err)
+	}
+	// Take before deliverScheduled handles the conflict.
+	d.stage2Run(t, "box", 0, nil, "take")
+	select {
+	case <-d.wake:
+	default:
+		t.Fatal("missed retry wake")
+	}
+}
+
+func TestShortLease(t *testing.T) {
+	for _, ttl := range []float64{0.3, 1, 2} {
+		if delay := idleDelay(&owner{TTL: ttl}); delay > sleepDuration(ttl)/3 {
+			t.Errorf("ttl %v delay %v", ttl, delay)
+		}
+	}
+}
+
+func TestRunLeaseWake(t *testing.T) {
+	d := indexedServer(t, stage2Server(t))
+	d.stage2Run(t, "box", 0, nil, "own", "claim", "--as", "a")
+	ch := d.index.watch(filepath.Join(d.root, "box"))
+	d.stage2Run(t, "box", 0, nil, "own", "run", "--as", "a", "--ttl", "0.3", "--", "/bin/true")
+	select {
+	case <-ch:
+	default:
+		t.Fatal("stream missed TTL change")
+	}
+}
