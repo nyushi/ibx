@@ -222,10 +222,20 @@ func storeMessage(o options, id string, body []byte, isPut bool) (stored bool, e
 			}
 			return err
 		}
+		var publishErr error
 		if isPut {
-			return publish()
+			publishErr = publish()
+		} else {
+			publishErr = publishWithReplyTo(o.box, id, o.replyTo, publish)
 		}
-		return publishWithReplyTo(o.box, id, o.replyTo, publish)
+		if publishErr == nil {
+			if o.at != "" {
+				o.index.markScheduled(o.box)
+			} else {
+				o.index.update(o.box, "")
+			}
+		}
+		return publishErr
 	})
 	if errors.Is(err, errSkip) {
 		return false, nil

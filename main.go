@@ -43,6 +43,9 @@ func (c invocation) getenv(key string) string {
 }
 
 type options struct {
+	index                                                         *idleIndex
+	explicitPoll                                                  bool
+	renewDelay                                                    *time.Duration
 	job                                                           jobDefinition
 	wake                                                          chan struct{}
 	lines, tsv, idFromBody, scheduled, listJSON, headers          bool
@@ -346,6 +349,7 @@ func parse(args []string, call invocation) (o options, err error) {
 					o.renotify = v
 				case "--poll":
 					o.poll = v
+					o.explicitPoll = true
 				case "--timeout":
 					o.timeout = v
 					o.hasTimeout = true
@@ -823,6 +827,9 @@ func checkOwner(box string, o options, require bool) error {
 	if cur.Name != o.as {
 		return &exitError{5, "owned by " + cur.Name}
 	}
+	if o.renewDelay != nil {
+		*o.renewDelay = idleDelay(cur)
+	}
 	return extendOwner(box, cur, o, time.Now())
 }
 
@@ -849,6 +856,7 @@ func verifyOwner(box string, o options) error {
 var errSkip = errors.New("skip")
 
 func ownClaim(o options) (int, error) {
+	defer o.index.signal(o.box)
 	var rec *owner
 	e := locked(o.box, func() error {
 		now := time.Now()
@@ -894,6 +902,7 @@ func ownClaim(o options) (int, error) {
 }
 
 func ownPass(o options) (int, error) {
+	defer o.index.signal(o.box)
 	var rec *owner
 	e := locked(o.box, func() error {
 		now := time.Now()
@@ -932,6 +941,7 @@ func ownPass(o options) (int, error) {
 }
 
 func ownDrop(o options) (int, error) {
+	defer o.index.signal(o.box)
 	e := locked(o.box, func() error {
 		cur, e := readOwner(o.box)
 		if e != nil {
@@ -1010,7 +1020,7 @@ func take(o options) (int, error) {
 	if e := locked(o.box, func() error { return checkOwner(o.box, o, false) }); e != nil {
 		return 0, e
 	}
-	es, e := entries(filepath.Join(o.box, "pending"))
+	es, e := o.pendingEntries()
 	if e != nil {
 		return 0, e
 	}
@@ -1047,6 +1057,7 @@ func take(o options) (int, error) {
 			if e = os.Rename(v.path, dst); e != nil {
 				return e
 			}
+			o.index.update(o.box, v.id)
 			body, e = io.ReadAll(f)
 			return e
 		})
@@ -1056,7 +1067,9 @@ func take(o options) (int, error) {
 		if e != nil {
 			return n, e
 		}
-		wakeDaemon(o)
+		if o.index.hasScheduled(o.box) {
+			wakeDaemon(o)
+		}
 		if e = output(o, v.id, body); e != nil {
 			return n, e
 		}
@@ -1099,7 +1112,11 @@ func moveHeld(o options, toDone bool) (int, error) {
 		if toDone {
 			return saveReceipt(o.box, o.arg, o.note, move)
 		}
-		return move()
+		if e := move(); e != nil {
+			return e
+		}
+		o.index.update(o.box, "")
+		return nil
 	})
 	return 0, e
 }
@@ -1193,6 +1210,12 @@ func execute(o options) (int, error) {
 			if o.ctx.Err() != nil {
 				return 0, nil
 			}
+			var changed <-chan struct{}
+			idle := time.Minute
+			if o.index != nil && !o.explicitPoll {
+				changed = o.index.watch(o.box)
+				o.renewDelay = &idle
+			}
 			if o.command == "stream" {
 				if o.as != "" {
 					if e := streamGuard(o, &seenOwner); e != nil {
@@ -1203,7 +1226,7 @@ func execute(o options) (int, error) {
 					return 0, e
 				}
 			} else {
-				es, e := entries(filepath.Join(o.box, "pending"))
+				es, e := o.pendingEntries()
 				if e != nil {
 					return 0, e
 				}
@@ -1218,6 +1241,9 @@ func execute(o options) (int, error) {
 				}
 			}
 			delay := o.poll
+			if changed != nil {
+				delay = idle.Seconds()
+			}
 			if o.command == "wait" && o.hasTimeout {
 				remaining := o.timeout - time.Since(start).Seconds()
 				if remaining <= 0 {
@@ -1228,6 +1254,8 @@ func execute(o options) (int, error) {
 			timer := time.NewTimer(sleepDuration(delay))
 			select {
 			case <-timer.C:
+			case <-changed:
+				timer.Stop()
 			case <-o.ctx.Done():
 				timer.Stop()
 				return 0, nil

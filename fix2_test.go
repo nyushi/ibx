@@ -115,7 +115,7 @@ func TestFix2BoxRoot(t *testing.T) {
 func TestFix2Version(t *testing.T) {
 	for _, arg := range []string{"--version", "version"} {
 		t.Run(arg, func(t *testing.T) {
-			eq(t, stageRun(t, 0, arg), "ibx 2.0.1\n")
+			eq(t, stageRun(t, 0, arg), "ibx 2.1.0\n")
 		})
 	}
 }
@@ -134,16 +134,16 @@ func TestFix2Recovery(t *testing.T) {
 	}
 	t.Run("manual", func(t *testing.T) {
 		startOther(t)
-		requireText(t, stageRun(t, 1, "status"), "version mismatch", "2.0.1", "other", "run: ibx daemon restart", "IBX_AUTORESTART=1")
+		requireText(t, stageRun(t, 1, "status"), "version mismatch", "2.1.0", "other", "run: ibx daemon restart", "IBX_AUTORESTART=1")
 		stageRun(t, 0, "daemon", "restart")
-		requireText(t, stageRun(t, 0, "status"), "version: 2.0.1")
+		requireText(t, stageRun(t, 0, "status"), "version: 2.1.0")
 	})
 	t.Run("automatic", func(t *testing.T) {
 		stageRun(t, 0, "daemon", "stop")
 		startOther(t)
 		t.Setenv("IBX_AUTORESTART", "1")
 		stageRun(t, 0, "--box", "box", "send", "retried")
-		requireText(t, stageRun(t, 0, "status"), "version: 2.0.1")
+		requireText(t, stageRun(t, 0, "status"), "version: 2.1.0")
 		requireText(t, stageRun(t, 0, "--box", "box", "list"), "retried")
 	})
 	t.Run("stop", func(t *testing.T) {

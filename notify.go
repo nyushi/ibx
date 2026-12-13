@@ -28,6 +28,7 @@ type notifySettings struct {
 }
 
 type notifyConfig struct {
+	Exclusive bool `json:"exclusive"`
 	notifySettings
 	Boxes     map[string]notifySettings `json:"boxes"`
 	DedupeTTL string                    `json:"dedupe_ttl"`
@@ -476,7 +477,11 @@ func storeFallback(o options, a notifyAttempt, code int) (bool, error) {
 		if e = resetNotifyIfEmpty(box); e != nil {
 			return e
 		}
-		return linkFile(temp, filepath.Join(box, "pending", id+".msg"))
+		if e := linkFile(temp, filepath.Join(box, "pending", id+".msg")); e != nil {
+			return e
+		}
+		o.index.update(box, "")
+		return nil
 	})
 	return err == nil, err
 }
@@ -488,7 +493,8 @@ func sweepNotifications(ctx context.Context, o options) {
 	defer hooks.Wait()
 
 	for {
-		delay := deliverScheduled(ctx, o, &hooks)
+		boxes, scheduled := o.sweepBoxes()
+		delay := deliverScheduled(ctx, o, &hooks, scheduled)
 		c, err := loadNotify(o.root)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "notification sweep:", err)
@@ -497,7 +503,7 @@ func sweepNotifications(ctx context.Context, o options) {
 			for box := range c.Boxes {
 				delay = min(delay, sweepPeriod(c.forBox(o.root, absolute(o.root, box)).SweepEvery))
 			}
-			err = eachBox(o.root, func(box string) {
+			visit := func(box string) {
 				if ctx.Err() != nil || archived(box) {
 					return
 				}
@@ -534,9 +540,9 @@ func sweepNotifications(ctx context.Context, o options) {
 						}
 					}
 				}()
-			})
-			if err != nil {
-				fmt.Fprintln(os.Stderr, "notification sweep:", err)
+			}
+			for _, box := range boxes {
+				visit(box)
 			}
 		}
 		timer := time.NewTimer(delay)

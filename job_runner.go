@@ -32,16 +32,20 @@ func (d daemonServer) wakeJobs() {
 }
 
 func (d daemonServer) runJobs(ctx context.Context) {
-	ticker := time.NewTicker(200 * time.Millisecond)
-	defer ticker.Stop()
 	defer d.jobWait()
 	for ctx.Err() == nil {
-		d.jobTick(ctx, time.Now())
+		empty := d.jobTick(ctx, time.Now())
+		delay := 200 * time.Millisecond
+		if empty && d.index != nil {
+			delay = 5 * time.Minute
+		}
+		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
-		case <-ticker.C:
+		case <-timer.C:
 		case <-d.jobs.wake:
 		}
+		timer.Stop()
 	}
 }
 
@@ -55,13 +59,16 @@ func jobExpired(j jobDefinition, now time.Time) bool {
 		(j.TTL != "" && !now.Before(j.CreatedAt.Add(ttl)))
 }
 
-func (d daemonServer) jobTick(ctx context.Context, now time.Time) {
+func (d daemonServer) jobTick(ctx context.Context, now time.Time) (empty bool) {
 	d.jobs.mu.Lock()
 	defer d.jobs.mu.Unlock()
 	definitions, err := d.jobDefinitions()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "job scan:", err)
 		return
+	}
+	if len(definitions) == 0 {
+		return true
 	}
 	type dueJob struct {
 		namedJob
@@ -147,6 +154,7 @@ func (d daemonServer) jobTick(ctx context.Context, now time.Time) {
 		d.jobs.workers.Add(1)
 		go d.runJob(runCtx, job.namedJob, config, run)
 	}
+	return false
 }
 
 type cappedJobOutput struct {
@@ -351,7 +359,7 @@ func (d daemonServer) publishJobOutput(ctx context.Context, job namedJob, previo
 // publication. Run notification hooks separately from the job process slots.
 func (d daemonServer) publishJobMessage(ctx context.Context, box, id string, body []byte, allowEmpty, failure bool) error {
 	call := invocation{stdout: io.Discard, stderr: os.Stderr, ctx: ctx, cwd: d.root, env: os.Environ()}
-	o := options{invocation: call, command: "send", root: d.root, box: box, id: id, hasID: true, maxSize: len(body), renotify: 300, notifyTimeout: 10}
+	o := options{index: d.index, wake: d.wake, invocation: call, command: "send", root: d.root, box: box, id: id, hasID: true, maxSize: len(body), renotify: 300, notifyTimeout: 10}
 	config, err := loadNotify(d.root)
 	if err != nil {
 		return err

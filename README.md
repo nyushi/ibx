@@ -56,6 +56,74 @@ daemon's version and retry the original command once. Daemons from before
 cross-version control was introduced must be stopped with their matching
 client before the new version can start.
 
+## Single-daemon mode for shared workspaces (2.1.0)
+
+If all agents use one daemon inside one Linux sandbox, keep `IBX_ROOT`
+on the persistent host mount. Set `exclusive` to `true` in the root's
+`ibx.json` to reduce idle I/O. The default is `false`. This is a promise
+by the operator, **not** a new lock. Use one absolute root, one socket
+and one spelling for each box. Avoid symlink aliases, case aliases and
+overlapping roots. The host can inspect files, but must not modify the
+queue while this mode is active. Do not use it with other writers,
+another sandbox accessing the same queue, or scripts that inject files
+directly. Changes made behind the daemon's back can remain invisible
+until restart.
+
+### Upgrade and rollback
+
+1. Set the same `IBX_ROOT` in every client and the daemon. Keep the existing
+   shared directory and socket settings. Build the new binary with
+   `go build -o ibx-2.1.0 .`. Keep your old binary for rollback.
+2. Pause producers and consumers and stop the existing daemon with its
+   matching binary (`ibx daemon stop`). Reconnect long-running clients
+   after the upgrade. For a new root without a daemon, skip the stop.
+3. Merge the top-level key `"exclusive": true` into the existing
+   `ibx.json`, preserving all other settings. For a new configuration
+   the complete file can be `{"exclusive":true}`. Changes to this key
+   require a daemon restart. An unreadable or invalid configuration
+   does not enable the mode.
+4. Use the new binary for all clients. Start it with `ibx daemon` in a
+   separate terminal or let the first normal command autostart it.
+   Check `ibx status` for version 2.1.0. Check `ibx boxes --all` and
+   compare `list`, `list --holding` and `list --scheduled` for a known
+   box before resuming work.
+5. To roll back, pause clients, stop the new daemon, remove the
+   `exclusive` key and start the previous binary. To keep 2.1.0 with
+   legacy polling, remove the key and restart 2.1.0 instead.
+
+There is no on-disk migration. Both modes use the same message files,
+owner records, receipts and scheduled files. No message is acknowledged
+from a write-behind cache. The existing file sync and rename/link steps
+are unchanged. The daemon rebuilds its box registry on startup and
+loads sorted pending entries on demand. Ensure the host mount supports
+the filesystem operations in Guarantees and limits. Network filesystems
+remain outside scope.
+
+### Behavior and tradeoffs
+
+- In both modes scheduled delivery and notification sweeps share one
+  directory walk. Exclusive mode uses the registry after startup and
+  checks scheduled directories with possible work. New scheduled sends
+  wake the scheduler. Notification checks still visit known boxes
+  periodically. An empty job registry is checked every five minutes
+  or immediately on job registration. Active jobs retain the 200 ms
+  scheduler interval.
+- Without an explicit `--poll`, exclusive `wait` and `stream` subscribe
+  before checking pending messages. Publication, release and ownership
+  changes wake subscribers. A timer rechecks at most 60 seconds later.
+  Explicit `--poll` selects the old polling cadence, **not** support for
+  out-of-band writes.
+- An idle owned stream now renews every third of its TTL, bounded to
+  1–60 seconds. A crash can therefore leave less time on the last
+  persisted lease than with one-second polling. Owner checks and
+  successful renewals still use the on-disk record. For the previous
+  renewal cadence use `stream --poll 1`.
+- The daemon keeps a box registry and a lazy sorted pending snapshot
+  per accessed box. Arrivals invalidate the snapshot. Sequential takes
+  reuse its remaining suffix. Memory depends on the number of boxes
+  and cached pending entries. Message bodies, deduplication and manual
+  reports still use files. No persistent index needs maintenance.
+
 ## Commands
 
 Select a box with `--box DIR` or `IBX_BOX`. With `IBX_ROOT` set, relative
@@ -82,8 +150,8 @@ can use absolute paths outside the root.
   without taking. The default lists pending messages. `--since` filters done
   entries by file change time. Scheduled output is id, delivery time, and
   first line, sorted by delivery time and then storage order.
-- `wait [--timeout SEC] [--poll SEC] [--max N]` takes on arrival. Default
-  polling is every second; without a timeout it waits indefinitely.
+- `wait [--timeout SEC] [--poll SEC] [--max N]` takes on arrival. Compatibility mode polls
+  every second by default. Without a timeout it waits indefinitely.
 - `stream [--poll SEC] [--as NAME] [--headers]` repeats take until writing
   detects a closed output pipe. `--headers` prints only the id and escaped
   first line, separated by a tab. With `--as` the stream also ends when
@@ -191,6 +259,7 @@ syntax, with units such as `ms`, `s`, `m`, and `h`.
 
 | Key | JSON type | Default | Meaning |
 | --- | --- | --- | --- |
+| `exclusive` | Boolean | `false` | Use one daemon as the only writer. See Single-daemon mode for shared workspaces. Restart required. |
 | `notify_cmd` | String | Empty | Shell command to run for a notification attempt. Empty disables configured notifications. |
 | `retry_after` | Duration string | `"30s"` | Delay before retrying a command that returned exit 75. |
 | `sweep_after` | Duration string | `"5m"` | Minimum pending-message age for a sweep to start an ordinary notification attempt. |
@@ -396,9 +465,10 @@ Scheduled delivery atomically renames the due file into pending, so a
 restart cannot republish that scheduled entry. If another pending entry
 has the same id, the scheduled entry waits for the pending slot to clear.
 Tee copies and notify commands run separately from publication. A daemon
-crash during fan-out can leave only some destination copies. `stream` and `wait` poll
-the files on the daemon side and relay output over the socket as it
-becomes available. Notifications are best effort and can repeat during
+crash during fan-out can leave only some destination copies.
+`stream` and `wait` use daemon-side polling in compatibility mode and
+subscribe to changes in exclusive mode unless given `--poll`. Both relay
+output over the socket. Notifications are best effort and can repeat during
 retries and periodic sweeps, or if the daemon dies after a hook runs but
 before it records the result. A notify command should tolerate repeated
 invocations. Receivers can list, take, or wait regardless of notification
@@ -447,7 +517,14 @@ From the repository root:
 
 ```sh
 go test ./...
+go test -race -run TestIdle ./...
+go test -run '^$' -bench BenchmarkIdleDrain -benchtime=3x -count=3
 ```
+
+The benchmark drains 200 messages one at a time in-process, excluding
+setup and daemon transport. To run it on a shared mount, create an empty
+temporary directory there and point `TMPDIR` at it for the benchmark.
+Keep that directory outside the live inbox root.
 
 ## License
 

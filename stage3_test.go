@@ -94,7 +94,7 @@ func TestStage3JobCLI(t *testing.T) {
 }
 
 type stage3Driver interface {
-	jobTick(context.Context, time.Time)
+	jobTick(context.Context, time.Time) bool
 	jobWait()
 }
 

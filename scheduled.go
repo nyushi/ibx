@@ -125,18 +125,20 @@ func sortScheduled(es []scheduledEntry) {
 
 // deliverScheduled performs publication in time order before the notification
 // sweep. A slow hook cannot delay publication of the next scheduled message.
-func deliverScheduled(ctx context.Context, o options, hooks *sync.WaitGroup) time.Duration {
+func deliverScheduled(ctx context.Context, o options, hooks *sync.WaitGroup, boxes []string) time.Duration {
 	delay := 10 * time.Second
+	if o.index != nil {
+		delay = 5 * time.Minute
+	}
 	var es []scheduledEntry
-	err := eachBox(o.root, func(box string) {
+	for _, box := range boxes {
 		found, err := scheduledEntries(box)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "scheduled delivery:", err)
+			o.index.markScheduled(box)
+			delay = min(delay, 10*time.Second)
 		}
 		es = append(es, found...)
-	})
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "scheduled delivery:", err)
 	}
 	sortScheduled(es)
 	// Run this batch's notification attempts in publication order. The
@@ -153,13 +155,18 @@ func deliverScheduled(ctx context.Context, o options, hooks *sync.WaitGroup) tim
 		}
 		if wait := time.Until(entry.due); wait > 0 {
 			delay = min(delay, wait)
-			break
+			o.index.markScheduled(entry.box)
+			continue
 		}
 		perBox := o
 		perBox.box = entry.box
 		// Only the originating send's persisted overrides apply to this hint.
 		perBox.hasNotify = false
 		body, err := publishScheduled(&perBox, entry)
+		if err != nil && !os.IsNotExist(err) {
+			o.index.markScheduled(entry.box)
+			delay = min(delay, 10*time.Second)
+		}
 		if errors.Is(err, errSkip) || os.IsNotExist(err) {
 			continue
 		}
@@ -245,6 +252,7 @@ func publishScheduled(o *options, entry scheduledEntry) (body []byte, err error)
 		if err := os.Rename(entry.path, dest); err != nil {
 			return err
 		}
+		o.index.update(o.box, "")
 		if err := unlink(notifyPath); err != nil {
 			fmt.Fprintln(os.Stderr, "scheduled notify cleanup:", err)
 		}

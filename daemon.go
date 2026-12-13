@@ -22,7 +22,7 @@ import (
 	"time"
 )
 
-var ibxVersion = "2.0.1"
+var ibxVersion = "2.1.0"
 
 const protocolVersion = 1
 const startupTimeout = 5 * time.Second
@@ -453,6 +453,7 @@ type shutdownRequest struct {
 }
 
 type daemonServer struct {
+	index    *idleIndex
 	root     string
 	start    time.Time
 	shutdown chan shutdownRequest
@@ -602,6 +603,7 @@ func (d daemonServer) serveVerified(conn net.Conn, finishControl func()) {
 	} else {
 		o.root = d.root
 		o.wake = d.wake
+		o.index = d.index
 		switch o.command {
 		case "job":
 			if err := d.jobCommand(o); err != nil {
@@ -761,6 +763,13 @@ func runDaemon(o options) (err error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	d := daemonServer{root: o.root, start: time.Now(), shutdown: make(chan shutdownRequest), stopping: ctx, wake: make(chan struct{}, 1)}
+	if c, err := loadNotify(o.root); err == nil && c.Exclusive {
+		idx, e := newIdleIndex(o.root)
+		if e != nil {
+			return fmt.Errorf("index boxes: %w", e)
+		}
+		d.index = idx
+	}
 	d.initJobs()
 	jobsDone := make(chan struct{})
 	go func() {
@@ -768,6 +777,7 @@ func runDaemon(o options) (err error) {
 		d.runJobs(ctx)
 	}()
 	o.wake = d.wake
+	o.index = d.index
 	signalCtx, stopSignals := signal.NotifyContext(ctx, syscall.SIGTERM, syscall.SIGINT)
 	defer stopSignals()
 	var requests sync.WaitGroup
