@@ -198,7 +198,16 @@ func TestStoppedHelper(t *testing.T) {
 	if os.Getenv("IBX_TEST_STOP") != "1" {
 		return
 	}
-	linkFile = func(a, b string) error { syscall.Kill(os.Getpid(), syscall.SIGSTOP); return os.Link(a, b) }
+	linkFile = func(_, _ string) error {
+		// A process-directed stop can be pending on another thread.
+		// Never reach publication while waiting for the parent to kill us.
+		if err := syscall.Kill(os.Getpid(), syscall.SIGSTOP); err != nil {
+			return err
+		}
+		for {
+			time.Sleep(time.Hour)
+		}
+	}
 	os.Exit(runCLI([]string{"--box", os.Getenv("IBX_TEST_BOX"), "put", "body"}))
 }
 func TestKilledAfterTmpWrite(t *testing.T) {
@@ -208,11 +217,22 @@ func TestKilledAfterTmpWrite(t *testing.T) {
 	if e := c.Start(); e != nil {
 		t.Fatal(e)
 	}
-	defer func() { c.Process.Kill(); c.Wait() }()
+	defer func() {
+		if c.ProcessState == nil {
+			c.Process.Kill()
+			c.Wait()
+		}
+	}()
 	var status syscall.WaitStatus
 	_, e := syscall.Wait4(c.Process.Pid, &status, syscall.WUNTRACED, nil)
 	if e != nil || !status.Stopped() {
 		t.Fatalf("not stopped: %v %v", status, e)
+	}
+	if err := c.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Wait(); err == nil || c.ProcessState == nil || c.ProcessState.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+		t.Fatalf("expected SIGKILL, got %v", err)
 	}
 	eq(t, count(t, filepath.Join(b, "pending")), 0)
 	eq(t, count(t, filepath.Join(b, "tmp")), 1)
