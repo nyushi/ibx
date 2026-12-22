@@ -194,8 +194,16 @@ func TestStageConcurrentClaim(t *testing.T) {
 }
 
 func TestStageNotify(t *testing.T) {
+	t.Run("compatibility", func(t *testing.T) { testStageNotify(t, false) })
+	t.Run("exclusive", func(t *testing.T) { testStageNotify(t, true) })
+}
+
+func testStageNotify(t *testing.T, exclusive bool) {
 	root := stageRoot(t)
 	config := `{"sweep_every":"30ms","sweep_after":"0s","boxes":{"a/box":{"notify_cmd":"exit 1","fallback":"b/box"},"b/box":{"notify_cmd":"exit 2","fallback":"c/box"},"retry/box":{"notify_cmd":"if test -f \"$IBX_BOX/ran\"; then exit 0; fi; touch \"$IBX_BOX/ran\"; exit 75","retry_after":"30ms","sweep_every":"1h","sweep_after":"1h"},"empty/box":{"notify_cmd":"touch \"$IBX_BOX/unexpected\""}}}`
+	if exclusive {
+		config = `{"exclusive":true,` + config[1:]
+	}
 	if err := os.WriteFile(filepath.Join(root, "ibx.json"), []byte(config), 0600); err != nil {
 		t.Fatal(err)
 	}

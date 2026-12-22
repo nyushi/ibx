@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -139,10 +140,14 @@ func (c jobConfig) executable(root, name string) (string, error) {
 }
 
 type jobScheduler struct {
-	mu      sync.Mutex
-	workers sync.WaitGroup
-	active  map[string]*jobRun
-	wake    chan struct{}
+	// Protected by mu. A nil slice means the exclusive registry has not loaded.
+	definitions []namedJob
+	states      map[string]jobState
+	next        time.Time
+	mu          sync.Mutex
+	workers     sync.WaitGroup
+	active      map[string]*jobRun
+	wake        chan struct{}
 }
 
 type jobRun struct {
@@ -176,14 +181,14 @@ type namedJob struct {
 }
 
 func (d daemonServer) jobDefinitions() ([]namedJob, error) {
-	entries, err := os.ReadDir(filepath.Join(d.root, "jobs"))
-	if os.IsNotExist(err) {
-		return nil, nil
+	if d.index != nil && d.jobs != nil && d.jobs.definitions != nil {
+		return d.jobs.definitions, nil
 	}
-	if err != nil {
+	entries, err := os.ReadDir(filepath.Join(d.root, "jobs"))
+	if err != nil && !os.IsNotExist(err) {
 		return nil, err
 	}
-	var definitions []namedJob
+	definitions := []namedJob{}
 	for _, entry := range entries {
 		name, ok := strings.CutSuffix(entry.Name(), ".json")
 		if !ok || !entry.Type().IsRegular() || !jobNamePattern.MatchString(name) {
@@ -195,6 +200,9 @@ func (d daemonServer) jobDefinitions() ([]namedJob, error) {
 		} else if !os.IsNotExist(err) {
 			fmt.Fprintln(os.Stderr, "job definition:", name, err)
 		}
+	}
+	if d.index != nil && d.jobs != nil {
+		d.jobs.definitions = definitions
 	}
 	return definitions, nil
 }
@@ -216,23 +224,60 @@ func (d daemonServer) jobStatePath(name string) string {
 }
 
 func (d daemonServer) readJobState(name string, j jobDefinition) (jobState, error) {
+	if d.index != nil {
+		if s, ok := d.jobs.states[name]; ok {
+			return s, nil
+		}
+	}
 	s := jobState{NextRun: j.CreatedAt}
 	err := readJobJSON(d.jobStatePath(name), &s)
 	if os.IsNotExist(err) {
 		err = nil
 	}
+	if err == nil && d.index != nil {
+		d.jobs.states[name] = s
+	}
 	return s, err
 }
 
 func (d daemonServer) saveJobState(name string, s jobState) error {
-	return writeJSON(d.jobStatePath(name), s)
+	if err := writeJSON(d.jobStatePath(name), s); err != nil {
+		return err
+	}
+	if d.index != nil {
+		d.jobs.states[name] = s
+	}
+	return nil
 }
 
 func (d daemonServer) removeJob(name string) error {
 	if err := unlink(d.jobFile(name, ".json")); err != nil {
 		return err
 	}
+	if d.index != nil {
+		delete(d.jobs.states, name)
+		d.cacheDefinition(name, nil)
+	}
 	return errors.Join(unlink(d.jobStatePath(name)), unlink(d.jobFile(name, ".prev")))
+}
+
+// Copy on change: a tick may remove jobs while iterating the old slice.
+func (d daemonServer) cacheDefinition(name string, j *jobDefinition) {
+	if d.jobs.definitions == nil {
+		return
+	}
+	defs := make([]namedJob, 0, len(d.jobs.definitions)+1)
+	for _, job := range d.jobs.definitions {
+		if job.name != name {
+			defs = append(defs, job)
+		}
+	}
+	if j != nil {
+		defs = append(defs, namedJob{name, *j})
+		// Preserve ReadDir order for jobs with identical NextRun.
+		sort.Slice(defs, func(i, k int) bool { return defs[i].name+".json" < defs[k].name+".json" })
+	}
+	d.jobs.definitions = defs
 }
 
 func (d daemonServer) invalidateJob(name string) {
@@ -259,10 +304,13 @@ func (d daemonServer) jobCommand(o options) error {
 			return err
 		}
 		d.invalidateJob(o.arg)
+		if d.index != nil {
+			defer d.wakeJobs()
+		}
 		return d.removeJob(o.arg)
 	}
 	j := o.job
-	j.CreatedAt = time.Now()
+	j.CreatedAt = time.Now().Round(0)
 	j.Box, j.Argv = o.box, o.runArgs
 	if o.at != "" {
 		deadline, err := parseDelivery(o.at, j.CreatedAt)
@@ -296,6 +344,9 @@ func (d daemonServer) jobCommand(o options) error {
 	}
 	if err := writeJSON(d.jobFile(o.arg, ".json"), j); err != nil {
 		return err
+	}
+	if d.index != nil {
+		d.cacheDefinition(o.arg, &j)
 	}
 	d.invalidateJob(o.arg)
 	d.wakeJobs()

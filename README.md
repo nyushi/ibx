@@ -56,7 +56,7 @@ daemon's version and retry the original command once. Daemons from before
 cross-version control was introduced must be stopped with their matching
 client before the new version can start.
 
-## Single-daemon mode for shared workspaces (2.1.0)
+## Single-daemon mode for shared workspaces (2.1.1)
 
 If all agents use one daemon inside one Linux sandbox, keep `IBX_ROOT`
 on the persistent host mount. Set `exclusive` to `true` in the root's
@@ -73,7 +73,7 @@ until restart.
 
 1. Set the same `IBX_ROOT` in every client and the daemon. Keep the existing
    shared directory and socket settings. Build the new binary with
-   `go build -o ibx-2.1.0 .`. Keep your old binary for rollback.
+   `go build -o ibx-2.1.1 .`. Keep your old binary for rollback.
 2. Pause producers and consumers and stop the existing daemon with its
    matching binary (`ibx daemon stop`). Reconnect long-running clients
    after the upgrade. For a new root without a daemon, skip the stop.
@@ -84,12 +84,12 @@ until restart.
    does not enable the mode.
 4. Use the new binary for all clients. Start it with `ibx daemon` in a
    separate terminal or let the first normal command autostart it.
-   Check `ibx status` for version 2.1.0. Check `ibx boxes --all` and
+   Check `ibx status` for version 2.1.1. Check `ibx boxes --all` and
    compare `list`, `list --holding` and `list --scheduled` for a known
    box before resuming work.
 5. To roll back, pause clients, stop the new daemon, remove the
-   `exclusive` key and start the previous binary. To keep 2.1.0 with
-   legacy polling, remove the key and restart 2.1.0 instead.
+   `exclusive` key and start the previous binary. To keep 2.1.1 with
+   legacy polling, remove the key and restart 2.1.1 instead.
 
 There is no on-disk migration. Both modes use the same message files,
 owner records, receipts and scheduled files. No message is acknowledged
@@ -101,13 +101,20 @@ remain outside scope.
 
 ### Behavior and tradeoffs
 
-- In both modes scheduled delivery and notification sweeps share one
-  directory walk. Exclusive mode uses the registry after startup and
-  checks scheduled directories with possible work. New scheduled sends
-  wake the scheduler. Notification checks still visit known boxes
-  periodically. An empty job registry is checked every five minutes
-  or immediately on job registration. Active jobs retain the 200 ms
-  scheduler interval.
+- Both modes find boxes from directory entries, including nested boxes.
+  A `pending` symlink still qualifies if its target is a directory.
+  Exclusive mode uses the startup registry for `boxes`, bulk ownership
+  commands and message lookup. It tracks new boxes and archive changes.
+  `status` answers from memory without walking the root or opening box files.
+- Scheduled sends wake the daemon. Exclusive mode checks only scheduled
+  directories with possible work. Notification sweeps share one `ibx.json`
+  read per pass and skip known empty queues in memory. The next arrival
+  clears stale notification state before publication.
+- Exclusive mode caches job definitions and state while persisting schedule
+  and result changes at the same points as before. The scheduler waits
+  for the next run, deadline, TTL expiry or failure notification retry,
+  with a 60-second maximum sleep. Setting, removing or finishing a job
+  wakes it. Compatibility mode retains its 200 ms job polling interval.
 - Without an explicit `--poll`, exclusive `wait` and `stream` subscribe
   before checking pending messages. Publication, release and ownership
   changes wake subscribers. A timer rechecks at most 60 seconds later.

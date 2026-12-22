@@ -125,7 +125,7 @@ func sortScheduled(es []scheduledEntry) {
 
 // deliverScheduled performs publication in time order before the notification
 // sweep. A slow hook cannot delay publication of the next scheduled message.
-func deliverScheduled(ctx context.Context, o options, hooks *sync.WaitGroup, boxes []string) time.Duration {
+func deliverScheduled(ctx context.Context, o options, hooks *sync.WaitGroup, boxes []string, config notifyConfig, configErr error) time.Duration {
 	delay := 10 * time.Second
 	if o.index != nil {
 		delay = 5 * time.Minute
@@ -148,7 +148,7 @@ func deliverScheduled(ctx context.Context, o options, hooks *sync.WaitGroup, box
 		id string
 	}
 	var hints []hint
-	config, configErr := loadNotify(o.root)
+
 	for _, entry := range es {
 		if ctx.Err() != nil {
 			break
@@ -196,7 +196,10 @@ func deliverScheduled(ctx context.Context, o options, hooks *sync.WaitGroup, box
 				if ctx.Err() != nil {
 					return
 				}
-				if _, err := notifyBox(hint.o, hint.id, true); err != nil {
+				if configErr != nil {
+					continue
+				}
+				if _, err := notifyConfigured(hint.o, hint.id, true, config); err != nil {
 					fmt.Fprintln(os.Stderr, "scheduled notify:", err)
 				}
 			}

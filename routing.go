@@ -195,10 +195,22 @@ func archived(box string) bool {
 
 func setArchive(o options) error {
 	err := locked(o.box, func() error {
-		if o.command == "archive" {
-			return atomicWrite(archivePath(o.box), nil)
+		var err error
+		archive := o.command == "archive"
+		if archive {
+			err = atomicWrite(archivePath(o.box), nil)
+		} else {
+			err = unlink(archivePath(o.box))
 		}
-		return unlink(archivePath(o.box))
+		if o.index != nil {
+			if err != nil {
+				archive = archived(o.box)
+			}
+			o.index.mu.Lock()
+			o.index.box(o.box).archived = archive
+			o.index.mu.Unlock()
+		}
+		return err
 	})
 	if err == nil && o.command == "unarchive" {
 		wakeDaemon(o)
@@ -214,8 +226,8 @@ func listBoxes(o options) (int, error) {
 	}
 	var resultErr error
 	now := time.Now()
-	err := eachBox(o.root, func(box string) {
-		if resultErr != nil || (!o.all && archived(box)) {
+	err := o.eachBox(func(box string) {
+		if resultErr != nil || (!o.all && o.isArchived(box)) {
 			return
 		}
 		es, err := entries(filepath.Join(box, "pending"))

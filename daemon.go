@@ -22,7 +22,7 @@ import (
 	"time"
 )
 
-var ibxVersion = "2.1.0"
+var ibxVersion = "2.1.1"
 
 const protocolVersion = 1
 const startupTimeout = 5 * time.Second
@@ -629,16 +629,33 @@ func (d daemonServer) serveVerified(conn net.Conn, finishControl func()) {
 	enc.Encode(packet{Kind: "exit", Code: code})
 }
 
+func (d daemonServer) statusJobs() ([]namedJob, error) {
+	if d.index != nil && d.jobs != nil {
+		d.jobs.mu.Lock()
+		defer d.jobs.mu.Unlock()
+	}
+	return d.jobDefinitions()
+}
+
 func (d daemonServer) status(out io.Writer) error {
 	boxes, jobs := 0, 0
-	if err := eachBox(d.root, func(box string) {
+	if d.index != nil {
+		d.index.mu.Lock()
+		for path, b := range d.index.boxes {
+			if b.exists && !b.archived && !filepath.IsAbs(relativeBox(d.root, path)) {
+				boxes++
+			}
+		}
+		d.index.mu.Unlock()
+
+	} else if err := eachBox(d.root, func(box string) {
 		if !archived(box) {
 			boxes++
 		}
 	}); err != nil {
 		return err
 	}
-	definitions, err := d.jobDefinitions()
+	definitions, err := d.statusJobs()
 	if err != nil {
 		return err
 	}

@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -177,7 +178,16 @@ fi`)
 }
 
 func TestStage3JobFailuresAndEnd(t *testing.T) {
+	t.Run("compatibility", func(t *testing.T) { testJobFailuresAndEnd(t, false) })
+	t.Run("exclusive", func(t *testing.T) { testJobFailuresAndEnd(t, true) })
+}
+
+func testJobFailuresAndEnd(t *testing.T, exclusive bool) {
 	d := jobFixture(t, map[string]any{"job_timeout": "300ms", "job_max_output": 16})
+	if exclusive {
+		d = indexedServer(t, d)
+		d.initJobs()
+	}
 	jobScript(t, d, `case "$(/bin/cat mode)" in
  timeout) /bin/sleep 20 ;;
  overflow) printf '01234567890123456789'; /bin/sleep 20 ;;
@@ -246,7 +256,16 @@ func jobAwaitFile(t *testing.T, path string) {
 }
 
 func TestStage3JobScheduling(t *testing.T) {
+	t.Run("compatibility", func(t *testing.T) { testJobScheduling(t, false) })
+	t.Run("exclusive", func(t *testing.T) { testJobScheduling(t, true) })
+}
+
+func testJobScheduling(t *testing.T, exclusive bool) {
 	d := jobFixture(t, map[string]any{"job_concurrency": 1, "job_timeout": "10s"})
+	if exclusive {
+		d = indexedServer(t, d)
+		d.initJobs()
+	}
 	jobScript(t, d, `if [ "$IBX_JOB" = a ]; then
 	printf 'a\n' >> runs
 	: > started
@@ -288,6 +307,9 @@ func TestStage3JobProcess(t *testing.T) {
 		return
 	}
 	d := daemonServer{root: root}
+	if os.Getenv("IBX_STAGE3_EXCLUSIVE") == "true" {
+		d = indexedServer(t, d)
+	}
 	init, ok := any(&d).(interface{ initJobs() })
 	if !ok {
 		t.Fatal("daemon has no job scheduler")
@@ -299,7 +321,16 @@ func TestStage3JobProcess(t *testing.T) {
 }
 
 func TestStage3JobSIGKILL(t *testing.T) {
+	t.Run("compatibility", func(t *testing.T) { testJobSIGKILL(t, false) })
+	t.Run("exclusive", func(t *testing.T) { testJobSIGKILL(t, true) })
+}
+
+func testJobSIGKILL(t *testing.T, exclusive bool) {
 	d := jobFixture(t, map[string]any{})
+	if exclusive {
+		d = indexedServer(t, d)
+		d.initJobs()
+	}
 	jobScript(t, d, ": > started; exec /bin/sleep 30")
 	// The restart assertion must observe the saved schedule before the next
 	// tick, even when starting a race-instrumented helper is slow.
@@ -310,7 +341,7 @@ func TestStage3JobSIGKILL(t *testing.T) {
 	}
 	run := func() *exec.Cmd {
 		cmd := exec.Command(self, "-test.run=^TestStage3JobProcess$")
-		cmd.Env = append(os.Environ(), "IBX_STAGE3_ROOT="+d.root)
+		cmd.Env = append(os.Environ(), "IBX_STAGE3_ROOT="+d.root, "IBX_STAGE3_EXCLUSIVE="+strconv.FormatBool(exclusive))
 		if err := cmd.Start(); err != nil {
 			t.Fatal(err)
 		}
@@ -346,6 +377,9 @@ func TestStage3JobSIGKILL(t *testing.T) {
 		t.Fatalf("before %v, after %v", before, after)
 	}
 	jobScript(t, d, "printf resumed")
+	if exclusive {
+		d.initJobs()
+	}
 	// Force the restored schedule due without waiting for a real interval.
 	driver := jobDriver(t, d)
 	driver.jobTick(context.Background(), time.Now().Add(time.Hour))

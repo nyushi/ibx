@@ -169,7 +169,7 @@ func prepareNotify(o options, id string, send bool, config notifyConfig) (a noti
 			return nil
 		}
 		var e error
-		a.pending, e = entries(filepath.Join(o.box, "pending"))
+		a.pending, e = o.pendingEntries()
 		if e != nil {
 			return e
 		}
@@ -338,6 +338,14 @@ func appendNotifyLog(o options, a notifyAttempt, code int, elapsed time.Duration
 }
 
 func notifyBox(o options, id string, send bool) (int, error) {
+	config, err := loadNotify(o.root)
+	if err != nil {
+		return 0, err
+	}
+	return notifyConfigured(o, id, send, config)
+}
+
+func notifyConfigured(o options, id string, send bool, config notifyConfig) (int, error) {
 	f, err := os.OpenFile(filepath.Join(o.box, "state", "notify.lock"), os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		if !send && os.IsNotExist(err) {
@@ -346,10 +354,6 @@ func notifyBox(o options, id string, send bool) (int, error) {
 		return 0, err
 	}
 	defer f.Close()
-	config, err := loadNotify(o.root)
-	if err != nil {
-		return 0, err
-	}
 	// Acquire the attempt lock before taking the box flock for the snapshot.
 	// Callers publish and release their locks before entering notifyBox.
 	mode := syscall.LOCK_EX
@@ -446,7 +450,7 @@ func storeFallback(o options, a notifyAttempt, code int) (bool, error) {
 	}
 	box := absolute(o.root, a.settings.Fallback)
 	id := fmt.Sprintf("notify-%x", sha256.Sum256([]byte(o.box+"\x00"+a.state.Episode)))
-	if err = setup(box, false); err != nil {
+	if err = o.index.setup(box, false); err != nil {
 		return false, err
 	}
 	temp, err := stageMessage(box, []byte(fmt.Sprintf("notification failed for %s at %s (exit %d)\n",
@@ -494,8 +498,8 @@ func sweepNotifications(ctx context.Context, o options) {
 
 	for {
 		boxes, scheduled := o.sweepBoxes()
-		delay := deliverScheduled(ctx, o, &hooks, scheduled)
 		c, err := loadNotify(o.root)
+		delay := deliverScheduled(ctx, o, &hooks, scheduled, c, err)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "notification sweep:", err)
 		} else {
@@ -504,8 +508,15 @@ func sweepNotifications(ctx context.Context, o options) {
 				delay = min(delay, sweepPeriod(c.forBox(o.root, absolute(o.root, box)).SweepEvery))
 			}
 			visit := func(box string) {
-				if ctx.Err() != nil || archived(box) {
+				if ctx.Err() != nil || o.isArchived(box) {
 					return
+				}
+				if o.index != nil {
+					perBox := o
+					perBox.box = box
+					if pending, e := perBox.pendingEntries(); e == nil && len(pending) == 0 {
+						return
+					}
 				}
 				settings := c.forBox(o.root, box)
 				state, e := readNotifyState(box)
@@ -528,7 +539,7 @@ func sweepNotifications(ctx context.Context, o options) {
 					defer hooks.Done()
 					perBox := o
 					perBox.box = box
-					code, e := notifyBox(perBox, "", false)
+					code, e := notifyConfigured(perBox, "", false, c)
 					if e != nil {
 						fmt.Fprintln(os.Stderr, "notification sweep:", e)
 					}

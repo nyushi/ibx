@@ -183,7 +183,7 @@ func notifyArrival(o options, config notifyConfig, id string, body []byte, prima
 // storeMessage is shared by direct sends and tee copies. Legacy put retains
 // pending-only dedupe and never replaces an existing pending file.
 func storeMessage(o options, id string, body []byte, isPut bool) (stored bool, err error) {
-	if err = setup(o.box, false); err != nil {
+	if err = o.index.setup(o.box, false); err != nil {
 		return false, err
 	}
 	temp, err := stageMessage(o.box, body)

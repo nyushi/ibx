@@ -111,7 +111,7 @@ func missingEntry(err error) bool {
 func findMessage(o options, visit func(box string) (bool, error)) (bool, error) {
 	var found bool
 	var visitErr error
-	err := eachBox(o.root, func(box string) {
+	err := o.eachBox(func(box string) {
 		if !found && visitErr == nil {
 			found, visitErr = visit(box)
 		}

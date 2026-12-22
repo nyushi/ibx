@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -17,15 +18,27 @@ type idleIndex struct {
 }
 
 type idleBox struct {
-	changed   chan struct{}
-	scheduled bool    // may have scheduled files
-	pending   []entry // immutable sorted snapshot, nil means unknown
-	revision  uint64
+	exists, archived bool
+	changed          chan struct{}
+	scheduled        bool    // may have scheduled files
+	pending          []entry // immutable sorted snapshot, nil means unknown
+	revision         uint64
 }
 
 func newIdleIndex(root string) (*idleIndex, error) {
 	idx := &idleIndex{boxes: make(map[string]*idleBox)}
-	err := eachBox(root, func(box string) { idx.boxes[box] = &idleBox{scheduled: true} })
+	info, err := os.Lstat(root)
+	if err != nil || !info.IsDir() {
+		return idx, err
+	}
+	err = walkBoxes(root, func(box string) {
+		idx.boxes[box] = &idleBox{scheduled: true, exists: true, archived: archived(box)}
+	}, func(box string) {
+		// Reuse the startup directory read. Non-empty queues stay lazy.
+		if b := idx.boxes[box]; b != nil {
+			b.pending = []entry{}
+		}
+	})
 	return idx, err
 }
 
@@ -145,7 +158,7 @@ func (o options) sweepBoxes() (boxes, scheduled []string) {
 	idx := o.index
 	idx.mu.Lock()
 	for path, b := range idx.boxes {
-		if filepath.IsAbs(relativeBox(o.root, path)) {
+		if !b.exists || filepath.IsAbs(relativeBox(o.root, path)) {
 			continue
 		}
 		boxes = append(boxes, path)
@@ -157,6 +170,60 @@ func (o options) sweepBoxes() (boxes, scheduled []string) {
 	idx.mu.Unlock()
 	sort.Strings(boxes)
 	return boxes, scheduled
+}
+
+// Register only after setup succeeds. A watch alone does not create a box.
+func (idx *idleIndex) setup(path string, holding bool) error {
+	if err := setup(path, holding); err != nil || idx == nil {
+		return err
+	}
+	idx.mu.Lock()
+	b := idx.box(path)
+	exists := b.exists
+	idx.mu.Unlock()
+	if !exists {
+		archive := archived(path)
+		children, e := os.ReadDir(filepath.Join(path, "pending"))
+		idx.mu.Lock()
+		if !b.exists {
+			b.archived = archive
+			b.exists = true
+			if e == nil && len(children) == 0 {
+				b.pending = []entry{}
+			}
+		}
+		idx.mu.Unlock()
+	}
+	return nil
+}
+
+func (o options) isArchived(path string) bool {
+	if o.index == nil {
+		return archived(path)
+	}
+	o.index.mu.Lock()
+	defer o.index.mu.Unlock()
+	return o.index.box(path).archived
+}
+
+func (o options) eachBox(visit func(string)) error {
+	if o.index == nil {
+		return eachBox(o.root, visit)
+	}
+	var boxes []string
+	o.index.mu.Lock()
+	for path, b := range o.index.boxes {
+		if b.exists && !filepath.IsAbs(relativeBox(o.root, path)) {
+			boxes = append(boxes, strings.ReplaceAll(path, "/", "\x00"))
+		}
+	}
+	o.index.mu.Unlock()
+	// WalkDir compares path components: a/box precedes a-2.
+	sort.Strings(boxes)
+	for _, box := range boxes {
+		visit(strings.ReplaceAll(box, "\x00", "/"))
+	}
+	return nil
 }
 
 func idleDelay(rec *owner) time.Duration {

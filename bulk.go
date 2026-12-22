@@ -22,19 +22,43 @@ func (o options) bulkOwner() bool {
 }
 
 func eachBox(root string, visit func(string)) error {
-	return filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
+	info, err := os.Lstat(root)
+	if err != nil || !info.IsDir() {
+		return err
+	}
+	return walkBoxes(root, visit, nil)
+}
+
+func walkBoxes(path string, visit func(string), empty func(string)) error {
+	children, err := os.ReadDir(path)
+	if err != nil {
+		return err
+	}
+	if empty != nil && len(children) == 0 && filepath.Base(path) == "pending" {
+		empty(filepath.Dir(path))
+	}
+	for _, child := range children {
+		if child.Name() != "pending" {
+			continue
 		}
-		if !d.IsDir() {
-			return nil
+		isDir := child.IsDir()
+		if child.Type()&fs.ModeSymlink != 0 {
+			info, e := os.Stat(filepath.Join(path, "pending"))
+			isDir = e == nil && info.IsDir()
 		}
-		if info, e := os.Stat(filepath.Join(path, "pending")); e == nil && info.IsDir() {
+		if isDir {
 			visit(path)
 		}
-
-		return nil
-	})
+		break
+	}
+	for _, child := range children {
+		if child.IsDir() {
+			if err := walkBoxes(filepath.Join(path, child.Name()), visit, empty); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func relativeBox(root, box string) string {
@@ -48,8 +72,8 @@ func relativeBox(root, box string) string {
 func bulkOwner(o options) (int, error) {
 	code := 0
 	var outputErr error
-	err := eachBox(o.root, func(box string) {
-		if outputErr != nil || archived(box) {
+	err := o.eachBox(func(box string) {
+		if outputErr != nil || o.isArchived(box) {
 			return
 		}
 		path := relativeBox(o.root, box)

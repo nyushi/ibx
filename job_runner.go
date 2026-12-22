@@ -21,7 +21,15 @@ func jobExecutableAccess(path string) bool {
 }
 
 func (d *daemonServer) initJobs() {
-	d.jobs = &jobScheduler{active: make(map[string]*jobRun), wake: make(chan struct{}, 1)}
+	d.jobs = &jobScheduler{
+		states: make(map[string]jobState),
+		active: make(map[string]*jobRun),
+		wake:   make(chan struct{}, 1),
+	}
+	if d.index != nil {
+		// Prime status before serving clients. The first tick retries scan errors.
+		_, _ = d.jobDefinitions()
+	}
 }
 
 func (d daemonServer) wakeJobs() {
@@ -34,10 +42,12 @@ func (d daemonServer) wakeJobs() {
 func (d daemonServer) runJobs(ctx context.Context) {
 	defer d.jobWait()
 	for ctx.Err() == nil {
-		empty := d.jobTick(ctx, time.Now())
+		d.jobTick(ctx, time.Now().Round(0))
 		delay := 200 * time.Millisecond
-		if empty && d.index != nil {
-			delay = 5 * time.Minute
+		if d.index != nil {
+			d.jobs.mu.Lock()
+			delay = min(time.Minute, time.Until(d.jobs.next))
+			d.jobs.mu.Unlock()
 		}
 		timer := time.NewTimer(delay)
 		select {
@@ -59,11 +69,20 @@ func jobExpired(j jobDefinition, now time.Time) bool {
 		(j.TTL != "" && !now.Before(j.CreatedAt.Add(ttl)))
 }
 
+func (s *jobScheduler) wakeBy(at time.Time) {
+	if !at.IsZero() && at.Before(s.next) {
+		s.next = at
+	}
+}
+
 func (d daemonServer) jobTick(ctx context.Context, now time.Time) (empty bool) {
 	d.jobs.mu.Lock()
 	defer d.jobs.mu.Unlock()
+	// Recheck wall time at least once per minute, even after clock changes.
+	d.jobs.next = now.Add(time.Minute)
 	definitions, err := d.jobDefinitions()
 	if err != nil {
+		d.jobs.wakeBy(now.Add(200 * time.Millisecond))
 		fmt.Fprintln(os.Stderr, "job scan:", err)
 		return
 	}
@@ -84,18 +103,21 @@ func (d daemonServer) jobTick(ctx context.Context, now time.Time) (empty bool) {
 		active := d.jobs.active[name]
 		s, err := d.readJobState(name, j)
 		if err != nil {
+			d.jobs.wakeBy(now.Add(200 * time.Millisecond))
 			fmt.Fprintln(os.Stderr, "job state:", name, err)
 			continue
 		}
 		if active == nil && !s.RunStarted.IsZero() {
 			s.RunStarted = time.Time{}
 			if err := d.saveJobState(name, s); err != nil {
+				d.jobs.wakeBy(now.Add(200 * time.Millisecond))
 				fmt.Fprintln(os.Stderr, "job recovery:", name, err)
 				continue
 			}
 		}
 		if s.PendingFailure != "" {
 			if err := d.publishJobFailure(ctx, name, j, &s); err != nil {
+				d.jobs.wakeBy(now.Add(200 * time.Millisecond))
 				fmt.Fprintln(os.Stderr, "job failure notification:", name, err)
 				continue
 			}
@@ -103,9 +125,15 @@ func (d daemonServer) jobTick(ctx context.Context, now time.Time) (empty bool) {
 		if (j.Once && !s.LastRun.IsZero()) || jobExpired(j, now) {
 			d.invalidateJob(name)
 			if err := d.removeJob(name); err != nil {
+				d.jobs.wakeBy(now.Add(200 * time.Millisecond))
 				fmt.Fprintln(os.Stderr, "job remove:", name, err)
 			}
 			continue
+		}
+		d.jobs.wakeBy(j.Deadline)
+		if j.TTL != "" {
+			ttl, _ := time.ParseDuration(j.TTL)
+			d.jobs.wakeBy(j.CreatedAt.Add(ttl))
 		}
 		every, err := time.ParseDuration(j.Every)
 		if err != nil || every < 5*time.Second {
@@ -114,6 +142,8 @@ func (d daemonServer) jobTick(ctx context.Context, now time.Time) (empty bool) {
 		}
 		if !now.Before(s.NextRun) {
 			due = append(due, dueJob{job, s, every})
+		} else {
+			d.jobs.wakeBy(s.NextRun)
 		}
 	}
 	if len(due) == 0 {
@@ -121,6 +151,7 @@ func (d daemonServer) jobTick(ctx context.Context, now time.Time) (empty bool) {
 	}
 	config, err := loadJobs(d.root)
 	if err != nil {
+		d.jobs.wakeBy(now.Add(200 * time.Millisecond))
 		fmt.Fprintln(os.Stderr, "job config:", err)
 		return
 	}
@@ -142,9 +173,11 @@ func (d daemonServer) jobTick(ctx context.Context, now time.Time) (empty bool) {
 			s.RunStarted = now
 		}
 		if err := d.saveJobState(job.name, s); err != nil {
+			d.jobs.wakeBy(now.Add(200 * time.Millisecond))
 			fmt.Fprintln(os.Stderr, "job scheduling:", job.name, err)
 			continue
 		}
+		d.jobs.wakeBy(s.NextRun)
 		if active != nil {
 			continue
 		}

@@ -1177,7 +1177,7 @@ func execute(o options) (int, error) {
 	}
 	needHolding := o.command == "ack" || o.command == "release" ||
 		(o.command == "take" && o.hold) || (o.command == "list" && o.holding)
-	if e := setup(o.box, needHolding); e != nil {
+	if e := o.index.setup(o.box, needHolding); e != nil {
 		return 0, e
 	}
 	switch o.command {
